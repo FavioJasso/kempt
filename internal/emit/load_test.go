@@ -418,3 +418,177 @@ func TestCheckAppend(t *testing.T) {
 		t.Errorf("column names match case-insensitively: %v", err)
 	}
 }
+
+func TestCheckAppendText(t *testing.T) {
+	text := []plan.Column{col("v", infer.Type{Base: infer.Text}, "")}
+	withValue := &plan.Plan{Table: "t", Columns: text, Rows: [][]any{{nil}, {"02134"}}}
+	allNull := &plan.Plan{Table: "t", Columns: text, Rows: [][]any{{nil}, {nil}}}
+	tests := []struct {
+		dt string
+		ok bool
+	}{
+		{"text", true},
+		{"character varying", true},
+		{"VARCHAR", true},
+		{"longtext", true},
+		{"blob", true},
+		{"integer", false},
+		{"BIGINT", false},
+		{"tinyint", false},
+		{"numeric", false},
+		{"double precision", false},
+		{"boolean", false},
+		{"date", false},
+		{"datetime", false},
+		{"timestamp without time zone", false},
+		{"interval", false},
+	}
+	for _, tt := range tests {
+		have := map[string]existingColumn{"v": {dataType: tt.dt}}
+		if err := checkAppend(have, withValue, "t"); (err == nil) != tt.ok {
+			t.Errorf("text into %s: err = %v, want ok=%v", tt.dt, err, tt.ok)
+		}
+		if err := checkAppend(have, allNull, "t"); err != nil {
+			t.Errorf("all-NULL text into %s: %v", tt.dt, err)
+		}
+	}
+}
+
+func TestSQLiteColumn(t *testing.T) {
+	num := func(dt string, p, s int64) existingColumn {
+		return existingColumn{dataType: dt, affinity: affNumeric, precision: sql.NullInt64{Int64: p, Valid: true}, scale: sql.NullInt64{Int64: s, Valid: true}}
+	}
+	tests := []struct {
+		declared string
+		strict   bool
+		want     existingColumn
+	}{
+		{"INTEGER", false, existingColumn{dataType: "integer", affinity: affInteger}},
+		{"unsigned big int", false, existingColumn{dataType: "integer", affinity: affInteger}},
+		{"VARCHAR(20)", false, existingColumn{dataType: "text", affinity: affText}},
+		{"", false, existingColumn{dataType: "blob", affinity: affBlob}},
+		{"DOUBLE", false, existingColumn{dataType: "real", affinity: affReal}},
+		{"DATE", false, existingColumn{dataType: "date", affinity: affNumeric}},
+		{"NUMERIC", false, existingColumn{dataType: "numeric", affinity: affNumeric}},
+		{"NUMERIC(12,2)", false, num("numeric", 12, 2)},
+		{"decimal( 10 )", false, num("decimal", 10, 0)},
+		{"STRING", false, existingColumn{dataType: "string", affinity: affNumeric}},
+		{"ANY", false, existingColumn{dataType: "any", affinity: affNumeric}},
+		{"ANY", true, existingColumn{dataType: "blob", affinity: affBlob}},
+	}
+	for _, tt := range tests {
+		if got := sqliteColumn(tt.declared, tt.strict); got != tt.want {
+			t.Errorf("sqliteColumn(%q, %v) = %+v, want %+v", tt.declared, tt.strict, got, tt.want)
+		}
+	}
+}
+
+// TestSQLiteAppendValues appends one value to a column of each declared type.
+// An accepted append must store the value unchanged.
+func TestSQLiteAppendValues(t *testing.T) {
+	ctx := context.Background()
+	text, big := infer.Type{Base: infer.Text}, infer.Type{Base: infer.BigInt}
+	dec := infer.Type{Base: infer.Decimal, Precision: 20, Scale: 2}
+	tests := []struct {
+		declared, options string
+		typ               infer.Type
+		v                 any
+		ok                bool
+	}{
+		{"TIME", "", text, "10:30", true},
+		{"UUID", "", text, "ab-12", true},
+		{"JSON", "", text, `{"a":1}`, true},
+		{"STRING", "", text, "hello", true},
+		{"DATE", "", text, "TBD", true},
+		{"DATETIME", "", text, "2024-01-01T10:00:00+02:00", true},
+		{"ANY", "STRICT", text, "02134", true},
+		{"ANY", "", text, "02134", false},
+		{"STRING", "", text, "02134", false},
+		{"UUID", "", text, " 1e5 ", false},
+		{"DATE", "", text, ".5", false},
+		{"NUMERIC", "", text, "n/a", false},
+		{"NUMERIC", "", dec, normalize.Decimal("123456789012345678.91"), false},
+		{"NUMERIC(38,10)", "", dec, normalize.Decimal("123456789012345678.91"), false},
+		{"REAL", "", dec, normalize.Decimal("123456789012345678.91"), false},
+		{"REAL", "", dec, normalize.Decimal("9007199254740993.00"), false},
+		{"TEXT", "", dec, normalize.Decimal("123456789012345678.91"), true},
+		{"REAL", "", big, int64(9007199254740993), false},
+		{"INTEGER", "", big, int64(9007199254740993), true},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%v into %s %s", tt.v, tt.declared, tt.options), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "x.db")
+			db := openSQLite(t, path)
+			if _, err := db.Exec("CREATE TABLE t (v " + tt.declared + ") " + tt.options); err != nil {
+				t.Fatal(err)
+			}
+			p := &plan.Plan{Sheet: "S", Table: "t", Columns: []plan.Column{col("v", tt.typ, "")}, Rows: [][]any{{tt.v}}}
+			_, err := Load(ctx, infer.SQLite, path, []*plan.Plan{p}, LoadOptions{IfExists: IfExistsAppend})
+			if !tt.ok {
+				if err == nil || !strings.Contains(err.Error(), "append to t") {
+					t.Fatalf("err = %v, want the append check to refuse it", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			if err := db.QueryRow("SELECT CAST(v AS TEXT) FROM t").Scan(&got); err != nil || got != normalize.Format(tt.v) {
+				t.Errorf("stored %q (err=%v), want %q", got, err, normalize.Format(tt.v))
+			}
+		})
+	}
+}
+
+// TestLoadSQLiteAppendCheck appends to a table kempt did not create and
+// checks that a refused append names the column and writes nothing.
+func TestLoadSQLiteAppendCheck(t *testing.T) {
+	ctx := context.Background()
+	text := infer.Type{Base: infer.Text, MaxLen: 5}
+	one := func(name string, typ infer.Type, v any) *plan.Plan {
+		return &plan.Plan{Sheet: "S", Table: "places", Columns: []plan.Column{col(name, typ, "")}, Rows: [][]any{{v}}}
+	}
+	tests := []struct {
+		name string
+		p    *plan.Plan
+		want string // in the error; "" = the append succeeds
+	}{
+		{"missing column", one("city", text, "Boston"), "no column city"},
+		{"leading zeros into integer", one("zip", text, "02134"), "column zip is integer"},
+		{"words into integer", one("zip", text, "n/a?"), "column zip is integer"},
+		{"text into date", one("day", text, "02134"), "column day is date"},
+		{"decimal into integer", one("zip", infer.Type{Base: infer.Decimal, Precision: 3, Scale: 1}, normalize.Decimal("12.5")), "column zip is integer"},
+		{"decimal into narrower numeric", one("price", infer.Type{Base: infer.Decimal, Precision: 5, Scale: 3}, normalize.Decimal("12.345")), "column price is numeric(6,2)"},
+		{"all-NULL text into integer", one("zip", infer.Type{Base: infer.Text}, nil), ""},
+		{"text into text", one("code", text, "02134"), ""},
+		{"int into integer", one("zip", infer.Type{Base: infer.Int}, int64(2134)), ""},
+	}
+	for _, schema := range []string{"", "main"} {
+		for _, tt := range tests {
+			t.Run(tt.name+"/schema="+schema, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "x.db")
+				db := openSQLite(t, path)
+				if _, err := db.Exec(`CREATE TABLE Places (Zip INTEGER, code VARCHAR(5), day DATE, price NUMERIC(6,2))`); err != nil {
+					t.Fatal(err)
+				}
+				_, err := Load(ctx, infer.SQLite, path, []*plan.Plan{tt.p}, LoadOptions{IfExists: IfExistsAppend, Schema: schema})
+				want := 1
+				if tt.want == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					want = 0
+					if err == nil || !strings.Contains(err.Error(), "append to") || !strings.Contains(err.Error(), tt.want) {
+						t.Errorf("err = %v, want the append check to mention %q", err, tt.want)
+					}
+				}
+				var n int
+				if err := db.QueryRow(`SELECT count(*) FROM Places`).Scan(&n); err != nil || n != want {
+					t.Errorf("%d rows (err=%v), want %d", n, err, want)
+				}
+			})
+		}
+	}
+}

@@ -203,7 +203,7 @@ It prints which source it used, with the password redacted.
 | `mysql://user:pass@host:3306/db` | go-sql-driver/mysql, batched multi-row `INSERT` |
 | `sqlite://path/to/file.db`, `file.db`, `file.sqlite` | modernc.org/sqlite (pure Go) |
 
-`--if-exists fail|replace|append` (default `fail`) decides what happens when the table already exists. `append` first checks the existing columns and refuses, without writing anything, when a column is missing or would change the new values (decimals into an integer or a narrower `NUMERIC`, timestamps into a `DATE`). `--dry-run` prints the DDL, the first 10 rows, and the report without connecting.
+`--if-exists fail|replace|append` (default `fail`) decides what happens when the table already exists. `append` first checks the existing columns and refuses, without writing anything, when a column is missing or would change the new values (decimals into an integer or a narrower `NUMERIC`, timestamps into a `DATE`, text into a numeric or date column). SQLite accepts text in a date column unless it looks like a number, and refuses numbers it would round. `--dry-run` prints the DDL, the first 10 rows, and the report without connecting.
 
 Postgres and SQLite load every table in one transaction, so a failed load leaves the database unchanged. MySQL commits DDL as it goes: with `fail`, kempt drops the tables it had created before the error; with `replace` and `append`, it prints the tables that were already committed. MySQL loads run in strict mode, so the server rejects a bad value instead of storing a zero or truncating it.
 
