@@ -63,6 +63,7 @@ func failureCases(prefix string) []struct {
 		{"append decimals into int", []*plan.Plan{mismatchPlan(prefix+"existing", 2, infer.Type{Base: infer.Decimal, Precision: 12, Scale: 2})}, IfExistsAppend},
 		{"append wider decimals", []*plan.Plan{mismatchPlan(prefix+"existing", 4, infer.Type{Base: infer.Decimal, Precision: 14, Scale: 4})}, IfExistsAppend},
 		{"append timestamps into date", []*plan.Plan{mismatchPlan(prefix+"existing", 5, infer.Type{Base: infer.Timestamp})}, IfExistsAppend},
+		{"append text into int", []*plan.Plan{mismatchPlan(prefix+"existing", 2, infer.Type{Base: infer.Text, MaxLen: 5})}, IfExistsAppend},
 	}
 }
 

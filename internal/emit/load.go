@@ -299,6 +299,15 @@ func loadSQLite(ctx context.Context, tx *sql.Tx, p *plan.Plan, opts LoadOptions)
 	if err := tx.QueryRowContext(ctx, q, p.Table).Scan(&count); err != nil {
 		return 0, fmt.Errorf("emit: check table %s: %w", resultName(opts.Schema, p.Table), err)
 	}
+	if mode, _ := ifExistsMode(opts.IfExists); count > 0 && mode == IfExistsAppend {
+		cols, err := sqliteColumns(ctx, tx, opts.Schema, p.Table)
+		if err != nil {
+			return 0, fmt.Errorf("emit: read columns of %s: %w", resultName(opts.Schema, p.Table), err)
+		}
+		if err := checkAppend(cols, p, resultName(opts.Schema, p.Table)); err != nil {
+			return 0, err
+		}
+	}
 	if err := prepareTable(ctx, d, count > 0, p, opts, func(q string) error {
 		_, err := tx.ExecContext(ctx, q)
 		return err
